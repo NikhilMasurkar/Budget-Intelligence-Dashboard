@@ -65,6 +65,8 @@ export default function AppModals({ app }) {
               onClose={app.hideAI}
               expenses={app.yearExpenses}
               income={app.yearIncome}
+              allExpenses={app.expenses}
+              allIncome={app.income}
               categories={categories}
               year={year}
               selMonths={app.selMonths}

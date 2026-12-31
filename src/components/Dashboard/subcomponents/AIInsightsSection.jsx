@@ -14,7 +14,7 @@ import {
 } from '../../../api/gemini'
 import { useAIInsightsSectionUi } from '../styles/AIInsightsSection.styles'
 
-const CACHE_PREFIX = 'budgetiq_ai_v7_'
+const CACHE_PREFIX = 'budgetiq_ai_v8_'
 const MONTH_NAMES  = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec']
 
 function getPeriodLabel(selMonths, year) {
@@ -44,18 +44,28 @@ function hashRows(rows) {
 }
 
 function makeCacheKey(year, selMonths, expenses, income, categories = []) {
-  const sel = selMonths || []
-  const mk  = [...sel].sort((a,b)=>a-b).join(',')
+  const mk  = [...(selMonths || [])].sort((a,b)=>a-b).join(',')
+  // The day is included because a month finishing changes the averages.
+  const day = new Date().toLocaleDateString('en-CA')
   const expRows = expenses
-    .filter(e => sel.includes(+e.month-1))
-    .map(e => `${e.month}|${e.categoryId}|${e.itemName}|${Math.round(+e.amount||0)}`)
+    .map(e => `${e.year}|${e.month}|${e.categoryId}|${e.itemName}|${Math.round(+e.amount||0)}`)
   const incRows = income
-    .filter(i => sel.includes(+i.month-1))
-    .map(i => `${i.month}|${i.source}|${Math.round(+i.amount||0)}`)
-  // Category NAMES go in the prompt, so renaming one must bust the cache even
-  // though every row's categoryId is unchanged.
-  const catRows = categories.map(c => `${c.id}|${c.name}`)
-  return `${CACHE_PREFIX}${year}_${mk}_${hashRows(expRows)}_${hashRows(incRows)}_${hashRows(catRows)}`
+    .map(i => `${i.year}|${i.month}|${i.source}|${Math.round(+i.amount||0)}`)
+  // Category names, types and budgets go in the prompt too, so changing one
+  // must bust the cache even though every row's categoryId is unchanged.
+  const catRows = categories.map(c => `${c.id}|${c.name}|${c.type}|${c.budget || 0}`)
+  return `${CACHE_PREFIX}${year}_${mk}_${day}_${hashRows(expRows)}_${hashRows(incRows)}_${hashRows(catRows)}`
+}
+
+// Keeps today's answers only; the key holds the date, so older ones are never read again.
+function saveResult(key, data) {
+  const today = `_${new Date().toLocaleDateString('en-CA')}_`
+  try {
+    Object.keys(localStorage)
+      .filter(k => k.startsWith('budgetiq_ai_v') && !k.includes(today))
+      .forEach(k => localStorage.removeItem(k))
+    localStorage.setItem(key, JSON.stringify(data))
+  } catch {}
 }
 
 // `tone` names a tone class in the stylesheet (toneAccent2, toneWarn, …).
@@ -122,7 +132,7 @@ function ScoreHero({ score, summary, employment, isEstimate }) {
   )
 }
 
-export default function AIInsightsSection({ open, onClose, expenses, income, categories, year, selMonths, userName }) {
+export default function AIInsightsSection({ open, onClose, expenses, income, allExpenses, allIncome, categories, year, selMonths, userName }) {
   const { classes: ui, cx } = useAIInsightsSectionUi()
   useThemeMode() // re-render so chart/score colours follow the theme
   const [state,    setState]    = useState('idle')
@@ -134,96 +144,75 @@ export default function AIInsightsSection({ open, onClose, expenses, income, cat
   const [chatInput,     setChatInput]     = useState('')
   const [chatLoading,   setChatLoading]   = useState(false)
   const chatEndRef  = useRef(null)
-  const fetchingRef = useRef(false)  // prevents concurrent analysis fetches
+  const fetchingRef = useRef(null)
 
   const hasKey        = AI_ENABLED
   // Memoised: a fresh array each render would recompute every memo below on every render.
   const effectiveMonths = useMemo(() => (selMonths?.length ? selMonths : [0,1,2,3,4,5,6,7,8,9,10,11]), [selMonths])
-  const cacheKey      = makeCacheKey(year, effectiveMonths, expenses, income, categories)
+  const cacheKey      = makeCacheKey(year, effectiveMonths, allExpenses || expenses, allIncome || income, categories)
   const periodKey     = `${year}_${[...effectiveMonths].sort((a,b)=>a-b).join(',')}`
   const periodLabel   = getPeriodLabel(effectiveMonths, year)
 
   // Instant score — pure JS, available immediately with no API call
   const instantScore = useMemo(() => {
     if (!expenses.length && !income.length) return null
-    return calcInstantScore({ expenses, income, categories, selMonths: effectiveMonths })
-  }, [expenses, income, categories, effectiveMonths])
+    return calcInstantScore({ expenses, income, categories, selMonths: effectiveMonths, year })
+  }, [expenses, income, categories, effectiveMonths, year])
 
   const financialContext = useMemo(
-    () => buildFinancialContext({ expenses, income, categories, selMonths: effectiveMonths, year, userName }),
-    [expenses, income, categories, effectiveMonths, year, userName]
+    () => buildFinancialContext({ expenses, income, allExpenses, allIncome, categories, selMonths: effectiveMonths, year, userName }),
+    [expenses, income, allExpenses, allIncome, categories, effectiveMonths, year, userName]
   )
 
-  // ── Background prefetch — fires even when modal is closed ────────────────
-  useEffect(() => {
-    if (!hasKey || (!expenses.length && !income.length)) return
-    try { if (localStorage.getItem(cacheKey)) return } catch {}
-    if (fetchingRef.current) return
+  // ── Analysis ─────────────────────────────────────────────────────────────
+  // fetchingRef holds the key being fetched. An answer that arrives after the
+  // period or the records changed is saved under its own key but not shown.
+  const runAnalysis = async (force = false) => {
+    const key = cacheKey
+    if (!force) {
+      try {
+        const cached = localStorage.getItem(key)
+        if (cached) {
+          fetchingRef.current = null
+          setResult(JSON.parse(cached)); setState('done')
+          return
+        }
+      } catch {}
+    }
+    setState('loading')
+    if (fetchingRef.current === key) return
+    fetchingRef.current = key
+    try {
+      const data = await getAIInsights({ expenses, income, allExpenses, allIncome, categories, selMonths: effectiveMonths, year, userName })
+      saveResult(key, data)
+      if (fetchingRef.current !== key) return
+      setResult(data)
+      setState('done')
+    } catch (e) {
+      if (fetchingRef.current !== key) return
+      setErrorMsg(e.message || 'Analysis failed')
+      setState('error')
+    }
+    fetchingRef.current = null
+  }
 
-    fetchingRef.current = true
-    getAIInsights({ expenses, income, categories, selMonths: effectiveMonths, year, userName })
-      .then(data => {
-        fetchingRef.current = false
-        try { localStorage.setItem(cacheKey, JSON.stringify(data)) } catch {}
-        setResult(data)
-        setState('done')
-      })
-      .catch(err => {
-        fetchingRef.current = false
-        setErrorMsg(err.message || 'Analysis failed')
-        setState(prev => prev === 'loading' ? 'error' : prev)
-      })
+  useEffect(() => {
+    if (open && hasKey) runAnalysis()
   // eslint-disable-next-line react-hooks/exhaustive-deps -- cacheKey already encodes the data; refetch only when it changes
-  }, [cacheKey, hasKey])
+  }, [open, hasKey, cacheKey])
 
-  // ── Modal open — reset UI, read cache (likely already populated) ──────────
+  // ── Fresh chat each time it is opened or the period changes ───────────────
   useEffect(() => {
-    if (!open || !hasKey) return
+    if (!open) return
     setActiveTab('analysis')
     setChatMessages([])
     setChatInput('')
-    setState('idle')
-    setResult(null)
-    try {
-      const cached = localStorage.getItem(cacheKey)
-      if (cached) { setResult(JSON.parse(cached)); setState('done'); return }
-    } catch {}
-    // Not cached yet — show loading state; background prefetch will resolve it
-    setState('loading')
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- reset only when opened or the period changes
   }, [open, periodKey])
 
   // Chat auto-scroll
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [chatMessages])
-
-  const runAnalysis = async (force = false) => {
-    if (!force) {
-      try {
-        const cached = localStorage.getItem(cacheKey)
-        if (cached) { setResult(JSON.parse(cached)); setState('done'); return }
-      } catch {}
-    }
-    if (fetchingRef.current && !force) {
-      setState('loading')
-      return  // background prefetch will update state when done
-    }
-    setState('loading')
-    setErrorMsg('')
-    fetchingRef.current = true
-    try {
-      const data = await getAIInsights({ expenses, income, categories, selMonths: effectiveMonths, year, userName })
-      setResult(data)
-      try { localStorage.setItem(cacheKey, JSON.stringify(data)) } catch {}
-      setState('done')
-    } catch (e) {
-      setErrorMsg(e.message)
-      setState('error')
-    } finally {
-      fetchingRef.current = false
-    }
-  }
 
   // ── Streaming chat send ───────────────────────────────────────────────────
   const handleSendChat = async (text) => {
@@ -253,7 +242,7 @@ export default function AIInsightsSection({ open, onClose, expenses, income, cat
     } catch (e) {
       setChatMessages(prev => [
         ...prev.slice(0, -1),
-        { role: 'ai', text: `Sorry, something went wrong. ${e.message}`, streaming: false }
+        { role: 'ai', text: `Sorry, something went wrong. ${e.message}`, streaming: false, failed: true }
       ])
     } finally {
       setChatLoading(false)
